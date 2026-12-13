@@ -18,15 +18,39 @@ public class ShopService : IShopService
 
     public async Task<IEnumerable<ShopDto>> GetShopsAsync()
     {
-        var shops = await _db.Shops.AsNoTracking().OrderBy(x => x.ShopName).ToListAsync();
-        var results = new List<ShopDto>();
+        // Load each shop once. Aggregate sales and payments in SQL instead of
+        // issuing two additional queries for every shop (N+1 query pattern).
+        var shops = await _db.Shops
+            .AsNoTracking()
+            .OrderBy(x => x.ShopName)
+            .ToListAsync();
 
-        foreach (var shop in shops)
+        var salesByShop = await _db.Sales
+            .AsNoTracking()
+            .GroupBy(x => x.ShopId)
+            .Select(group => new
+            {
+                ShopId = group.Key,
+                Total = group.Sum(x => (decimal?)x.TotalAmount) ?? 0m
+            })
+            .ToDictionaryAsync(x => x.ShopId, x => x.Total);
+
+        var paymentsByShop = await _db.Payments
+            .AsNoTracking()
+            .GroupBy(x => x.ShopId)
+            .Select(group => new
+            {
+                ShopId = group.Key,
+                Total = group.Sum(x => (decimal?)x.Amount) ?? 0m
+            })
+            .ToDictionaryAsync(x => x.ShopId, x => x.Total);
+
+        return shops.Select(shop =>
         {
-            var salesTotal = await _db.Sales.AsNoTracking().Where(x => x.ShopId == shop.ShopId).SumAsync(x => (decimal?)x.TotalAmount ?? 0m);
-            var paymentsTotal = await _db.Payments.AsNoTracking().Where(x => x.ShopId == shop.ShopId).SumAsync(x => (decimal?)x.Amount ?? 0m);
+            salesByShop.TryGetValue(shop.ShopId, out var salesTotal);
+            paymentsByShop.TryGetValue(shop.ShopId, out var paymentsTotal);
 
-            results.Add(new ShopDto
+            return new ShopDto
             {
                 ShopId = shop.ShopId,
                 ShopName = shop.ShopName,
@@ -36,10 +60,8 @@ public class ShopService : IShopService
                 CurrentOutstandingBalance = shop.OpeningBalance + salesTotal - paymentsTotal,
                 CreatedAt = shop.CreatedAt,
                 UpdatedAt = shop.UpdatedAt
-            });
-        }
-
-        return results;
+            };
+        }).ToList();
     }
 
     public async Task<ShopDto> CreateShopAsync(CreateShopRequest request)
