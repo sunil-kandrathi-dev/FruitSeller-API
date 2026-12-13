@@ -104,57 +104,89 @@ public class ReportService : IReportService
     {
         var today = DateOnly.FromDateTime(DateTime.UtcNow);
 
-        var todaySalesTotalTask = _db.Sales.AsNoTracking()
+        // EF Core does not allow concurrent queries on one DbContext.
+        // Keep these database operations sequential and combine the two
+        // today's-sales metrics into one aggregate query.
+        var todaySalesSummary = await _db.Sales
+            .AsNoTracking()
             .Where(x => x.SaleDate == today)
-            .SumAsync(x => (decimal?)x.TotalAmount ?? 0m);
-
-        var todayBoxesDistributedTask = _db.Sales.AsNoTracking()
-            .Where(x => x.SaleDate == today)
-            .SumAsync(x => (int?)x.BoxQuantity ?? 0);
-
-        var todayPaymentCollectionsTask = _db.Payments.AsNoTracking()
-            .Where(x => x.PaymentDate == today)
-            .SumAsync(x => (decimal?)x.Amount ?? 0m);
-
-        var outstandingByShop = await _db.Shops.AsNoTracking()
-            .Select(shop => new
+            .GroupBy(_ => 1)
+            .Select(group => new
             {
-                shop.OpeningBalance,
-                SalesTotal = _db.Sales.AsNoTracking()
-                    .Where(sale => sale.ShopId == shop.ShopId)
-                    .Sum(sale => (decimal?)sale.TotalAmount ?? 0m),
-                PaymentsTotal = _db.Payments.AsNoTracking()
-                    .Where(payment => payment.ShopId == shop.ShopId)
-                    .Sum(payment => (decimal?)payment.Amount ?? 0m)
+                Total = group.Sum(x => (decimal?)x.TotalAmount) ?? 0m,
+                Boxes = group.Sum(x => (int?)x.BoxQuantity) ?? 0
             })
+            .FirstOrDefaultAsync();
+
+        var todayPaymentCollections = await _db.Payments
+            .AsNoTracking()
+            .Where(x => x.PaymentDate == today)
+            .SumAsync(x => (decimal?)x.Amount) ?? 0m;
+
+        // Aggregate once per shop in SQL, rather than executing correlated
+        // sales/payment subqueries for every shop.
+        var salesByShop = await _db.Sales
+            .AsNoTracking()
+            .GroupBy(x => x.ShopId)
+            .Select(group => new
+            {
+                ShopId = group.Key,
+                Total = group.Sum(x => (decimal?)x.TotalAmount) ?? 0m
+            })
+            .ToDictionaryAsync(x => x.ShopId, x => x.Total);
+
+        var paymentsByShop = await _db.Payments
+            .AsNoTracking()
+            .GroupBy(x => x.ShopId)
+            .Select(group => new
+            {
+                ShopId = group.Key,
+                Total = group.Sum(x => (decimal?)x.Amount) ?? 0m
+            })
+            .ToDictionaryAsync(x => x.ShopId, x => x.Total);
+
+        var shops = await _db.Shops
+            .AsNoTracking()
+            .Select(shop => new { shop.ShopId, shop.OpeningBalance })
             .ToListAsync();
 
-        var totalOutstandingBalance = outstandingByShop
-            .Sum(x => BusinessRules.CalculateOutstanding(x.OpeningBalance, x.SalesTotal, x.PaymentsTotal));
+        var totalOutstandingBalance = shops.Sum(shop =>
+        {
+            salesByShop.TryGetValue(shop.ShopId, out var salesTotal);
+            paymentsByShop.TryGetValue(shop.ShopId, out var paymentsTotal);
 
-        var stockByFruit = await _db.InventoryMovements.AsNoTracking()
+            return BusinessRules.CalculateOutstanding(
+                shop.OpeningBalance,
+                salesTotal,
+                paymentsTotal);
+        });
+
+        var stockByFruit = await _db.InventoryMovements
+            .AsNoTracking()
             .GroupBy(x => x.FruitId)
-            .Select(x => new
+            .Select(group => new
             {
-                FruitId = x.Key,
-                CurrentStock = x.Sum(y => y.QuantityChange)
+                FruitId = group.Key,
+                CurrentStock = group.Sum(x => x.QuantityChange)
             })
-            .Join(_db.Fruits.AsNoTracking(), x => x.FruitId, f => f.FruitId, (x, f) => new FruitStockSummaryDto
-            {
-                FruitId = f.FruitId,
-                FruitName = f.FruitName,
-                CurrentStock = x.CurrentStock
-            })
+            .Join(
+                _db.Fruits.AsNoTracking(),
+                stock => stock.FruitId,
+                fruit => fruit.FruitId,
+                (stock, fruit) => new FruitStockSummaryDto
+                {
+                    FruitId = fruit.FruitId,
+                    FruitName = fruit.FruitName,
+                    CurrentStock = stock.CurrentStock
+                })
             .OrderBy(x => x.FruitName)
             .ToListAsync();
 
-        await Task.WhenAll(todaySalesTotalTask, todayBoxesDistributedTask, todayPaymentCollectionsTask);
-
         return new DashboardDto
         {
-            TodaySalesTotal = await todaySalesTotalTask,
-            TodayBoxesDistributed = await todayBoxesDistributedTask,
-            TodayPaymentCollections = await todayPaymentCollectionsTask,
+            TodaySalesTotal = todaySalesSummary?.Total ?? 0m,
+            TodayBoxesDistributed = todaySalesSummary?.Boxes ?? 0,
+            TodayPaymentCollections = todayPaymentCollections,
             TotalOutstandingBalance = totalOutstandingBalance,
             CurrentStockByFruit = stockByFruit
         };
